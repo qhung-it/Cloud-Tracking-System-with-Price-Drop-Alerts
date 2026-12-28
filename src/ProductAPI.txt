@@ -1,0 +1,182 @@
+
+import json
+import os
+from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+
+import boto3
+from boto3.dynamodb.conditions import Key
+
+dynamodb = boto3.resource("dynamodb")
+
+products_table = dynamodb.Table(os.environ["PRODUCTS_TABLE"])
+history_table = dynamodb.Table(os.environ["HISTORY_TABLE"])
+
+
+def convert_decimal(value):
+    if isinstance(value, Decimal):
+        if value % 1 == 0:
+            return int(value)
+        return float(value)
+
+    if isinstance(value, list):
+        return [convert_decimal(v) for v in value]
+
+    if isinstance(value, dict):
+        return {k: convert_decimal(v) for k, v in value.items()}
+
+    return value
+
+
+def response(status_code, body):
+    return {
+        "statusCode": status_code,
+        "headers": {
+            "Content-Type": "application/json"
+        },
+        "body": json.dumps(convert_decimal(body))
+    }
+
+
+def get_body(event):
+    raw_body = event.get("body")
+
+    if not raw_body:
+        return {}
+
+    if isinstance(raw_body, dict):
+        return raw_body
+
+    return json.loads(raw_body)
+
+
+def lambda_handler(event, context):
+    try:
+        route_key = event.get("routeKey", "")
+        path_parameters = event.get("pathParameters") or {}
+
+        # POST /products
+        if route_key == "POST /products":
+            body = get_body(event)
+
+            required_fields = [
+                "product_id",
+                "name",
+                "url",
+                "current_price",
+                "target_price",
+                "email"
+            ]
+
+            for field in required_fields:
+                if field not in body:
+                    return response(400, {
+                        "message": f"Missing field: {field}"
+                    })
+
+            item = {
+                "product_id": str(body["product_id"]),
+                "name": str(body["name"]),
+                "url": str(body["url"]),
+                "current_price": Decimal(str(body["current_price"])),
+                "target_price": Decimal(str(body["target_price"])),
+                "email": str(body["email"]),
+                "last_checked": body.get(
+                    "last_checked",
+                    datetime.now(timezone.utc).isoformat()
+                )
+            }
+
+            products_table.put_item(Item=item)
+
+            return response(201, {
+                "message": "Product created successfully",
+                "product": item
+            })
+
+        # GET /products
+        elif route_key == "GET /products":
+            items = []
+            scan_kwargs = {}
+
+            while True:
+                result = products_table.scan(**scan_kwargs)
+                items.extend(result.get("Items", []))
+
+                if "LastEvaluatedKey" not in result:
+                    break
+
+                scan_kwargs["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+
+            return response(200, {
+                "products": items
+            })
+
+        # PUT /products/{product_id}/target
+        elif route_key == "PUT /products/{product_id}/target":
+            product_id = path_parameters.get("product_id")
+
+            if not product_id:
+                return response(400, {
+                    "message": "Missing product_id"
+                })
+
+            body = get_body(event)
+
+            if "target_price" not in body:
+                return response(400, {
+                    "message": "Missing target_price"
+                })
+
+            target_price = Decimal(str(body["target_price"]))
+
+            result = products_table.update_item(
+                Key={"product_id": product_id},
+                UpdateExpression="SET target_price = :target",
+                ExpressionAttributeValues={
+                    ":target": target_price
+                },
+                ReturnValues="ALL_NEW"
+            )
+
+            return response(200, {
+                "message": "Target price updated successfully",
+                "product": result["Attributes"]
+            })
+
+        # GET /products/{product_id}/history
+        elif route_key == "GET /products/{product_id}/history":
+            product_id = path_parameters.get("product_id")
+
+            if not product_id:
+                return response(400, {
+                    "message": "Missing product_id"
+                })
+
+            result = history_table.query(
+                KeyConditionExpression=Key("product_id").eq(product_id),
+                ScanIndexForward=False
+            )
+
+            return response(200, {
+                "product_id": product_id,
+                "history": result.get("Items", [])
+            })
+
+        return response(404, {
+            "message": "Route not found",
+            "route_key": route_key
+        })
+
+    except (ValueError, InvalidOperation, json.JSONDecodeError) as error:
+        print("Input error:", str(error))
+        return response(400, {
+            "message": str(error)
+        })
+
+    except Exception as error:
+        print("Unexpected error:", str(error))
+        return response(500, {
+            "message": "Internal server error",
+            "error": str(error)
+        })
